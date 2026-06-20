@@ -1,0 +1,58 @@
+# Copyright (C) 2026 Jorge Andre Castro
+# GPL-2.0-or-later
+[package]
+edition       = "2024"
+name          = "embassy-piezo"
+version       = "0.1.0"
+authors       = ["Jorge Andre Castro <georgeandrec@gmail.com>"]
+description   = "Driver async no_std pour capteur de vibration piézoélectrique, basé sur Embassy et esp-hal."
+documentation = "https://docs.rs/embassy-piezo"
+readme        = "README.md"
+keywords      = ["embassy", "piezo", "vibration", "no-std", "embedded"]
+categories    = ["embedded", "no-std", "hardware-support"]
+license       = "GPL-2.0-or-later"
+repository    = "https://github.com/jorgeandrecastro/embassy-piezo"
+build         = false
+autolib       = false
+autobins      = false
+autoexamples  = false
+autotests     = false
+autobenches   = false
+[lib]
+name = "embassy_piezo"
+path = "src/lib.rs"
+[dependencies.esp-hal]
+version  = "1.1"
+features = ["unstable"]
+[dependencies.embassy-time]
+version = "0.5"
+[dependencies.embassy-sync]
+version = "0.8"
+[dependencies.embassy-futures]
+version = "0.1"
+[features]
+# Ces features permettent à l'utilisateur de choisir le MCU cible.
+# esp-hal ne permet pas d'activer plusieurs puces simultanément.
+# L'utilisateur doit activer une feature dans son projet.
+# Par défaut, on reste sur l'ESP32 d'origine pour le cargo check.
+default = ["esp32"]
+# Définition pour l'ESP32 d'origine (Xtensa)
+esp32   = ["esp-hal/esp32"]
+# Définition pour l'ESP32-C2 (RISC-V)
+esp32c2 = ["esp-hal/esp32c2"]
+# Définition pour l'ESP32-C3 (RISC-V)
+esp32c3 = ["esp-hal/esp32c3"]
+# Définition pour l'ESP32-C6 (RISC-V)
+esp32c6 = ["esp-hal/esp32c6"]
+# Définition pour l'ESP32-H2 (RISC-V)
+esp32h2 = ["esp-hal/esp32h2"]
+# Définition pour l'ESP32-S2 (Xtensa)
+esp32s2 = ["esp-hal/esp32s2"]
+# Définition pour l'ESP32-S3 (Xtensa)
+esp32s3 = ["esp-hal/esp32s3"]
+[profile.release]
+opt-level     = "z"
+lto           = true
+codegen-units = 1
+panic         = "abort"
+strip         = true
