@@ -28,7 +28,7 @@ async natif, zéro allocation, zéro `unsafe`, détection sans polling.
 
 ```toml
 [dependencies]
-embassy-piezo    = { version = "0.1.0", features = ["esp32c3"] } # adapter la feature à ta puce
+embassy-piezo    = { version = "0.2.0", features = ["esp32c3"] } # adapter la feature à ta puce
 esp-hal          = { version = "1.1", features = ["unstable"] }
 esp-rtos         = { version = "0.3", features = ["embassy"] }   # fournit l'executor + le time-driver embassy (esp-hal >= 1.x)
 embassy-executor = "0.10"
@@ -42,7 +42,7 @@ embassy-sync     = "0.8"
 
 > ⚠ **`esp-hal-embassy` est obsolète depuis `esp-hal 1.x`** : il a été
 > remplacé par `esp-rtos` (feature `embassy`). Si tu pars d'un projet
-> récent, n'installe **pas** `esp-hal-embassy` — utilise `esp-rtos` comme
+> récent, n'installe **pas** `esp-hal-embassy` : utilise `esp-rtos` comme
 > indiqué ci-dessous, sinon Cargo échouera à résoudre les versions
 > (`esp-hal-embassy` reste figé sur `esp-hal ^1.0.0-rc.0`).
 
@@ -61,7 +61,7 @@ embassy-sync     = "0.8"
 > Si le pin reste haut en permanence, tourner le potentiomètre dans le sens horaire.
 >
 > ⚠ Évite les broches de strapping au boot (ex. GPIO2, GPIO8, GPIO9 sur
-> ESP32-C3 — vérifie le datasheet de ta puce). Choisis une broche libre
+> ESP32-C3 : vérifie le datasheet de ta puce). Choisis une broche libre
 > standard (ex. GPIO4, GPIO5, GPIO7, GPIO18…).
 
 ---
@@ -79,7 +79,7 @@ let peripherals = esp_hal::init(esp_hal::Config::default());
 let timg0 = TimerGroup::new(peripherals.TIMG0);
 let software_interrupt = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
 
-// Remplace l'ancien esp_hal_embassy::init(...) — requis avant tout
+// Remplace l'ancien esp_hal_embassy::init(...) : requis avant tout
 // Timer::after / with_timeout / spawn de tâche async.
 esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
 ```
@@ -111,7 +111,7 @@ let pin       = Input::new(peripherals.GPIO7, InputConfig::default().with_pull(P
 let mut piezo = PiezoVibration::new_with_debounce(pin, 12);
 ```
 
-### Debounce — guide pratique
+### Debounce : guide pratique
 
 Après chaque front montant, le driver attend `debounce_ms` millisecondes puis
 vérifie que le pin est toujours haut. Si le signal est retombé entre-temps
@@ -120,7 +120,7 @@ incrémenter le compteur.
 
 | `debounce_ms` | Cas d'usage                                   |
 |---------------|-----------------------------------------------|
-| `0`           | Désactivé — tout front montant est compté     |
+| `0`           | Désactivé : tout front montant est compté     |
 | `5–10`        | Filtrage électrique léger (risque de double-comptage) |
 | **`12`**      | **Valeur de référence validée sur module piézo DO générique — 1 tap = 1 comptage exact** |
 | `15–30`       | Plage acceptable selon le module, à recalibrer si besoin |
@@ -228,7 +228,7 @@ piezo.reset_count();
 
 > 💡 **Astuce debug matériel** : si tu n'es pas sûr que le câblage/capteur
 > fonctionne avant même de tester la détection de front, ajoute une tâche
-> de polling temporaire qui logue `is_vibrating()` toutes les 500ms — ça
+> de polling temporaire qui logue `is_vibrating()` toutes les 500ms : ça
 > confirme que le signal physique change bien quand tu tapes, indépendamment
 > de toute la logique de debounce/edge-detection.
 
@@ -335,6 +335,6 @@ embassy-piezo/
 
 ## 📜 Licence
 
-GPL-2.0-or-later — voir [LICENSE](LICENSE).
+GPL-2.0-or-later : voir [LICENSE](LICENSE).
 
 Copyright (C) 2026 Jorge Andre Castro
