@@ -3,14 +3,14 @@
 [package]
 edition       = "2024"
 name          = "embassy-piezo"
-version       = "0.2.0"
+version       = "0.3.0"
 authors       = ["Jorge Andre Castro <georgeandrec@gmail.com>"]
 description   = "Driver async no_std pour capteur de vibration piézoélectrique, basé sur Embassy et esp-hal."
 documentation = "https://docs.rs/embassy-piezo"
 readme        = "README.md"
 keywords      = ["embassy", "piezo", "vibration", "no-std", "embedded"]
 categories    = ["embedded", "no-std", "hardware-support"]
-license       = "GPL-2.0-or-later"
+license = "MIT OR Apache-2.0"
 repository    = "https://github.com/jorgeandrecastro/embassy-piezo"
 build         = false
 autolib       = false
