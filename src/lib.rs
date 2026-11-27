@@ -1,65 +1,39 @@
-// Copyright (C) 2026 Jorge Andre Castro
-// GPL-2.0-or-later
-
-//! # embassy-piezo
+//! # hazard3-piezo
 //!
-//! Driver asynchrone `no_std` pour capteur de vibration piézoélectrique (DO).
+//! Async `no_std` driver for a piezoelectric vibration sensor (DO).
 //!
-//! Portage **esp-hal** (ESP32 / ESP32-Cx / ESP32-Sx). La logique métier est
-//! inchangée par rapport à la version `embassy-rp` : seul le type `Input`
-//! provient désormais de `esp_hal::gpio` au lieu de `embassy_rp::gpio`.
+//! Compatible with pins implementing `embedded-hal` and
+//! `embedded-hal-async`, including `hazard3-rp` pins on RP2350.
 //!
-//! ## Caractéristiques
-//! - Async natif via GPIO `esp-hal` (trait `embedded-hal-async` `Wait`)
-//! - Détection front montant sans polling (zéro CPU en attente)
-//! - Comptage d'événements avec timeout configurable
-//! - Debounce configurable pour filtrer les rebonds électriques
-//! - Compatible signaux globaux inter-tâches
-//! - Zéro allocation, zéro `unsafe`
+//! ## Features
+//! - Native async through the `embedded-hal-async` GPIO `Wait` trait
+//! - Rising edge detection without polling (zero CPU while waiting)
+//! - Event counting with a configurable timeout
+//! - Configurable debouncing to filter electrical bounce
+//! - Compatible with global inter-task signals
+//! - Zero allocation, zero `unsafe`
 //!
-//! ## Pré-requis (Cargo.toml)
-//! ```toml
-//! [dependencies]
-//! esp-hal          = { version = "1", features = ["esp32"] } # adapter la cible
-//! esp-hal-embassy  = "0.99"   # fournit l'executor + le time-driver embassy
-//! embassy-executor = "0.7"
-//! embassy-time     = "0.4"
-//! ```
-//! `embassy-time` reste utilisé tel quel : `esp-hal-embassy` fournit
-//! l'implémentation de l'horloge (`embassy_time::Timer` / `with_timeout`)
-//! pour toutes les puces supportées par `esp-hal`, exactement comme
-//! `embassy-rp` le fait pour le RP2040.
+//! The default time backend is `hazard3-time`. For upstream Embassy,
+//! disable default features and enable `time-upstream`. The application
+//! must provide the corresponding time driver.
 //!
-//! ## Exemple minimal
+//! ## Minimal example
 //! ```rust,ignore
-//! use esp_hal::gpio::{Input, InputConfig, Pull};
-//!
-//! let pin = Input::new(peripherals.GPIO15, InputConfig::default().with_pull(Pull::Down));
+//! use hazard3_piezo::PiezoVibration;
+//! // pin: an already configured async GPIO input
 //! let mut piezo = PiezoVibration::new(pin);
 //!
-//! piezo.wait_for_vibration().await;
+//! piezo.wait_for_vibration().await?;
 //! let count = piezo.count();
 //! ```
 //!
-//! ## Exemple avec debounce
+//! ## Example with debouncing
 //! ```rust,ignore
-//! use esp_hal::gpio::{Input, InputConfig, Pull};
-//!
-//! // Chocs humains : ignorer les rebonds électriques sous 100 ms
-//! let pin = Input::new(peripherals.GPIO15, InputConfig::default().with_pull(Pull::Down));
+//! // Human impacts: ignore electrical bounce shorter than 100 ms
 //! let mut piezo = PiezoVibration::new_with_debounce(pin, 100);
 //!
-//! let event = piezo.wait_for_vibration().await;
-//! defmt::info!("choc #{}", event.count);
-//! ```
-//!
-//! ## Initialisation requise côté application
-//! ```rust,ignore
-//! use esp_hal::timer::timg::TimerGroup;
-//!
-//! let peripherals = esp_hal::init(esp_hal::Config::default());
-//! let timg0 = TimerGroup::new(peripherals.TIMG0);
-//! esp_hal_embassy::init(timg0.timer0); // requis avant tout Timer::after / with_timeout
+//! let event = piezo.wait_for_vibration().await?;
+//! defmt::info!("impact #{}", event.count);
 //! ```
 
 #![no_std]
@@ -69,203 +43,382 @@ pub mod error;
 pub mod signals;
 
 pub use error::PiezoError;
-pub use esp_hal::gpio::Level;
 
-use embassy_time::{with_timeout, Duration, Timer};
-use esp_hal::gpio::Input;
+#[cfg(all(feature = "time-hazard3", feature = "time-upstream"))]
+compile_error!("Les features \"time-hazard3\" et \"time-upstream\" sont exclusives.");
+#[cfg(not(any(feature = "time-hazard3", feature = "time-upstream")))]
+compile_error!("Activer une feature temporelle : \"time-hazard3\" ou \"time-upstream\".");
 
-/// Événement de vibration horodaté.
+#[cfg(feature = "time-upstream")]
+use embassy_time as time_backend;
+#[cfg(all(feature = "time-hazard3", not(feature = "time-upstream")))]
+use time_hazard3_backend as time_backend;
+
+use embedded_hal::digital::InputPin;
+use embedded_hal_async::digital::Wait;
+pub use time_backend::Duration;
+use time_backend::{Timer, with_timeout};
+
+/// Timestamped vibration event.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VibrationEvent {
-    /// Nombre de vibrations détectées depuis la création du driver.
+    /// Number of vibrations detected since the driver was created.
     pub count: u32,
-    /// `true` si le pin est actuellement haut (vibration en cours).
+    /// `true` if the pin is currently high (vibration in progress).
     pub active: bool,
 }
 
-/// Driver pour capteur de vibration piézoélectrique (sortie numérique DO).
+/// Driver for a piezoelectric vibration sensor (digital DO output).
 ///
-/// Le pin DO du capteur passe à l'état haut lors d'une vibration.
-/// La sensibilité est réglable via le potentiomètre du module.
+/// The sensor's DO pin goes high when a vibration occurs.
+/// Sensitivity can be adjusted with the module's potentiometer.
 ///
 /// # Debounce
 ///
-/// Le paramètre `debounce_ms` filtre les rebonds électriques après un front
-/// montant : si le pin est retombé avant la fin du délai, l'événement est
-/// ignoré et l'attente recommence.
+/// The `debounce_ms` parameter filters electrical bounce after a rising
+/// edge: if the pin goes low before the delay ends, the event is
+/// ignored and waiting starts again.
 ///
-/// | `debounce_ms` | Cas d'usage                                      |
+/// | `debounce_ms` | Use case                                         |
 /// |---------------|--------------------------------------------------|
-/// | `0`           | Désactivé tout front montant est compté        |
-/// | `5`           | Filtrage électrique basique                      |
-/// | `100`         | Chocs humains (frappe, impact mécanique)         |
+/// | `0`           | Disabled: every rising edge is counted          |
+/// | `5`           | Basic electrical filtering                       |
+/// | `100`         | Human impacts (taps, mechanical impacts)         |
 ///
-/// ⚠ Ne pas dépasser la durée physique du signal : une valeur trop élevée
-/// ferait manquer des événements légitimes.
-pub struct PiezoVibration<'a> {
-    pin: Input<'a>,
+/// ⚠ Do not exceed the physical signal duration: too high a value
+/// would cause legitimate events to be missed.
+pub struct PiezoVibration<P> {
+    pin: P,
     count: u32,
     debounce_ms: u64,
 }
 
-impl<'a> PiezoVibration<'a> {
-    /// Crée un driver sans debounce (`debounce_ms = 0`).
+impl<P: InputPin + Wait> PiezoVibration<P> {
+    /// Creates a driver without debouncing (`debounce_ms = 0`).
     ///
-    /// Tout front montant est immédiatement comptabilisé.
-    ///
-    /// # Arguments
-    /// * `pin` : `Input` esp-hal déjà configuré (DO du capteur).
-    ///   Utiliser `Pull::Down` si le capteur ne tire pas lui-même la ligne :
-    ///   `Input::new(gpio, InputConfig::default().with_pull(Pull::Down))`.
-    pub fn new(pin: Input<'a>) -> Self {
-        Self { pin, count: 0, debounce_ms: 0 }
-    }
-
-    /// Crée un driver avec debounce.
-    ///
-    /// Après chaque front montant, attend `debounce_ms` millisecondes avant
-    /// de valider l'événement. Si le pin est retombé entre-temps (rebond),
-    /// l'événement est ignoré silencieusement et l'attente recommence.
+    /// Every rising edge is counted immediately.
     ///
     /// # Arguments
-    /// * `pin`         : `Input` esp-hal déjà configuré (DO du capteur).
-    /// * `debounce_ms` : Délai de confirmation en millisecondes (`0` = désactivé).
+    /// * `pin`: already configured async GPIO input (sensor DO).
+    pub fn new(pin: P) -> Self {
+        Self {
+            pin,
+            count: 0,
+            debounce_ms: 0,
+        }
+    }
+
+    /// Creates a driver with debouncing.
     ///
-    /// # Valeurs recommandées
-    /// - `0`   : tout voir : haute fréquence, signaux continus, tests
-    /// - `5`   : filtrage électrique basique
-    /// - `100` : chocs humains discrets (frappe, impact mécanique)
-    pub fn new_with_debounce(pin: Input<'a>, debounce_ms: u64) -> Self {
-        Self { pin, count: 0, debounce_ms }
+    /// After each rising edge, waits `debounce_ms` milliseconds before
+    /// confirming the event. If the pin has gone low in the meantime (bounce),
+    /// the event is silently ignored and waiting starts again.
+    ///
+    /// # Arguments
+    /// * `pin`: already configured async GPIO input (sensor DO).
+    /// * `debounce_ms`: confirmation delay in milliseconds (`0` = disabled).
+    ///
+    /// # Recommended values
+    /// - `0`: capture everything: high frequency, continuous signals, tests
+    /// - `5`: basic electrical filtering
+    /// - `100`: discrete human impacts (taps, mechanical impacts)
+    pub fn new_with_debounce(pin: P, debounce_ms: u64) -> Self {
+        Self {
+            pin,
+            count: 0,
+            debounce_ms,
+        }
     }
 
-    //  Lecture instantanée 
-    /// `true` si une vibration est détectée à cet instant.
-    pub fn is_vibrating(&self) -> bool {
-        self.pin.is_high()
+    // Instantaneous reading
+    /// `true` if a vibration is detected now, or a GPIO error.
+    pub fn is_vibrating(&mut self) -> Result<bool, PiezoError> {
+        self.pin.is_high().map_err(|_| PiezoError::PinUnavailable)
     }
 
-    /// Nombre de vibrations comptées depuis la création du driver.
+    /// Number of vibrations counted since the driver was created.
     pub fn count(&self) -> u32 {
         self.count
     }
 
-    /// Remet le compteur à zéro.
+    /// Resets the counter to zero.
     pub fn reset_count(&mut self) {
         self.count = 0;
     }
 
-    /// Retourne un snapshot de l'état courant.
-    pub fn state(&self) -> VibrationEvent {
-        VibrationEvent {
+    /// Returns a snapshot of the current state, or a GPIO error.
+    pub fn state(&mut self) -> Result<VibrationEvent, PiezoError> {
+        Ok(VibrationEvent {
             count: self.count,
-            active: self.is_vibrating(),
-        }
+            active: self.is_vibrating()?,
+        })
     }
 
-    //  Attente asynchrone 
+    fn record_vibration(&mut self) -> Result<VibrationEvent, PiezoError> {
+        let active = self.is_vibrating()?;
+        self.count = self.count.saturating_add(1);
+        Ok(VibrationEvent {
+            count: self.count,
+            active,
+        })
+    }
 
-    /// Attend le prochain front montant (début de vibration).
+    // Asynchronous waiting
+
+    /// Waits for the next rising edge (start of a vibration).
     ///
-    /// Ne consomme pas de CPU pendant l'attente.
+    /// Does not consume CPU while waiting.
     ///
-    /// Si `debounce_ms > 0`, confirme que le pin est encore haut après le
-    /// délai avant de valider. Les rebonds (pin retombé avant la fin du délai)
-    /// sont ignorés et l'attente recommence automatiquement.
+    /// If `debounce_ms > 0`, confirms that the pin is still high after the
+    /// delay before accepting the event. Bounces (the pin going low before the
+    /// delay ends) are ignored and waiting automatically starts again.
     ///
-    /// Incrémente le compteur interne à chaque détection validée.
-    pub async fn wait_for_vibration(&mut self) -> VibrationEvent {
+    /// Increments the internal counter for each confirmed detection.
+    /// Returns `PinUnavailable` if a GPIO read or wait fails.
+    pub async fn wait_for_vibration(&mut self) -> Result<VibrationEvent, PiezoError> {
         loop {
-            self.pin.wait_for_high().await;
+            self.pin
+                .wait_for_high()
+                .await
+                .map_err(|_| PiezoError::PinUnavailable)?;
 
             if self.debounce_ms > 0 {
                 Timer::after(Duration::from_millis(self.debounce_ms)).await;
-                // Rebond : signal retombé avant la fin du délai → on ignore
-                if !self.is_vibrating() {
+                // Bounce: the signal went low before the delay ended; ignore it.
+                if !self.is_vibrating()? {
                     continue;
                 }
             }
 
-            self.count = self.count.saturating_add(1);
-            return self.state();
+            return self.record_vibration();
         }
     }
 
-    /// Attend le prochain front montant avec un timeout.
+    /// Waits for the next rising edge with a timeout.
     ///
-    /// Le timeout englobe l'intégralité de la détection, délai de debounce
-    /// inclus : un choc détecté à `t` ms doit laisser au moins `debounce_ms`
-    /// ms avant l'expiration du timeout pour être validé.
+    /// The timeout covers the entire detection, including the debounce
+    /// delay: an impact detected at `t` ms must leave at least `debounce_ms`
+    /// ms before the timeout expires to be confirmed.
     ///
-    /// # Retour
-    /// - `Ok(VibrationEvent)` : vibration détectée dans le délai
-    /// - `Err(PiezoError::Timeout)` : délai expiré sans vibration confirmée
+    /// # Returns
+    /// - `Ok(VibrationEvent)`: vibration detected within the timeout
+    /// - `Err(PiezoError::Timeout)`: timeout expired without a confirmed vibration
+    /// - `Err(PiezoError::PinUnavailable)`: GPIO error
     pub async fn wait_for_vibration_timeout(
         &mut self,
         timeout: Duration,
     ) -> Result<VibrationEvent, PiezoError> {
         with_timeout(timeout, async {
             loop {
-                self.pin.wait_for_high().await;
+                self.pin
+                    .wait_for_high()
+                    .await
+                    .map_err(|_| PiezoError::PinUnavailable)?;
 
                 if self.debounce_ms > 0 {
                     Timer::after(Duration::from_millis(self.debounce_ms)).await;
-                    if !self.is_vibrating() {
+                    if !self.is_vibrating()? {
                         continue;
                     }
                 }
 
-                return;
+                return Ok::<(), PiezoError>(());
             }
         })
         .await
-        .map_err(|_| PiezoError::Timeout)?;
+        .map_err(|_| PiezoError::Timeout)??;
 
-        self.count = self.count.saturating_add(1);
-        Ok(self.state())
+        self.record_vibration()
     }
 
-    /// Attend la fin d'une vibration (front descendant).
+    /// Waits for a vibration to end (falling edge).
     ///
-    /// Utile pour mesurer la durée d'un événement.
-    pub async fn wait_for_silence(&mut self) {
-        self.pin.wait_for_low().await;
+    /// Useful for measuring an event's duration. Returns a GPIO error
+    /// if waiting fails.
+    pub async fn wait_for_silence(&mut self) -> Result<(), PiezoError> {
+        self.pin
+            .wait_for_low()
+            .await
+            .map_err(|_| PiezoError::PinUnavailable)
     }
 
-    /// Attend la fin d'une vibration avec un timeout.
+    /// Waits for a vibration to end with a timeout.
     ///
-    /// # Retour
-    /// - `Ok(())` : silence atteint dans le délai
-    /// - `Err(PiezoError::Timeout)` : vibration toujours active après le délai
-    pub async fn wait_for_silence_timeout(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<(), PiezoError> {
+    /// # Returns
+    /// - `Ok(())`: silence reached within the timeout
+    /// - `Err(PiezoError::Timeout)`: vibration still active after the timeout
+    /// - `Err(PiezoError::PinUnavailable)`: GPIO error
+    pub async fn wait_for_silence_timeout(&mut self, timeout: Duration) -> Result<(), PiezoError> {
         with_timeout(timeout, self.pin.wait_for_low())
             .await
-            .map_err(|_| PiezoError::Timeout)
+            .map_err(|_| PiezoError::Timeout)?
+            .map_err(|_| PiezoError::PinUnavailable)
     }
 
-    // Comptage sur fenêtre temporelle 
+    // Counting over a time window
 
-    /// Compte les vibrations détectées pendant une durée donnée.
+    /// Waits for a duration, then returns the change in the counter.
     ///
-    /// Utile pour mesurer une fréquence ou détecter une activité soutenue.
-    ///
-    /// # Exemple
+    /// # Example
     /// ```rust,ignore
-    /// // Combien de chocs en 2 secondes ?
+    /// // Wait 2 seconds, then read the change in the counter.
     /// let n = piezo.count_during(Duration::from_secs(2)).await;
     /// ```
     ///
-    /// ⚠ Cette méthode suppose que `wait_for_vibration()` est appelée de
-    /// manière concurrente (par exemple dans une autre tâche) pour incrémenter
-    /// le compteur interne pendant que le délai s'écoule.
+    /// This method does not detect vibrations itself. The mutable borrow
+    /// prevents another task from modifying this driver while waiting.
     pub async fn count_during(&mut self, window: Duration) -> u32 {
         let start = self.count;
         Timer::after(window).await;
-        // Les fronts montants sont comptés par wait_for_vibration()
-        // appelé dans une tâche parallèle  ici on lit juste le delta.
         self.count.saturating_sub(start)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use core::{
+        cell::Cell,
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    use embedded_hal::digital::{ErrorKind, ErrorType};
+    use std::rc::Rc;
+    use time_hazard3_backend::{Duration as MockDuration, MockDriver};
+
+    #[derive(Default)]
+    struct PinState {
+        high: Cell<bool>,
+        fail_read: Cell<bool>,
+        fail_wait: Cell<bool>,
+    }
+
+    struct MockPin(Rc<PinState>);
+
+    impl ErrorType for MockPin {
+        type Error = ErrorKind;
+    }
+
+    impl InputPin for MockPin {
+        fn is_high(&mut self) -> Result<bool, Self::Error> {
+            if self.0.fail_read.get() {
+                Err(ErrorKind::Other)
+            } else {
+                Ok(self.0.high.get())
+            }
+        }
+
+        fn is_low(&mut self) -> Result<bool, Self::Error> {
+            self.is_high().map(|high| !high)
+        }
+    }
+
+    impl Wait for MockPin {
+        async fn wait_for_high(&mut self) -> Result<(), Self::Error> {
+            if self.0.fail_wait.get() {
+                Err(ErrorKind::Other)
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn wait_for_low(&mut self) -> Result<(), Self::Error> {
+            if self.0.fail_wait.get() {
+                Err(ErrorKind::Other)
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn wait_for_rising_edge(&mut self) -> Result<(), Self::Error> {
+            self.wait_for_high().await
+        }
+        async fn wait_for_falling_edge(&mut self) -> Result<(), Self::Error> {
+            self.wait_for_low().await
+        }
+        async fn wait_for_any_edge(&mut self) -> Result<(), Self::Error> {
+            self.wait_for_high().await
+        }
+    }
+
+    #[test]
+    fn debounce_and_timeouts() {
+        let clock = MockDriver::get();
+        clock.reset();
+        let state = Rc::new(PinState::default());
+        state.high.set(true);
+        let mut piezo = PiezoVibration::new_with_debounce(MockPin(state.clone()), 10);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        {
+            let mut detection = pin!(piezo.wait_for_vibration_timeout(Duration::from_millis(5)));
+            assert!(detection.as_mut().poll(&mut cx).is_pending());
+            clock.advance(MockDuration::from_millis(5));
+            assert_eq!(
+                detection.as_mut().poll(&mut cx),
+                Poll::Ready(Err(PiezoError::Timeout))
+            );
+        }
+        assert_eq!(piezo.count(), 0);
+        {
+            let mut detection = pin!(piezo.wait_for_vibration_timeout(Duration::from_millis(30)));
+            assert!(detection.as_mut().poll(&mut cx).is_pending());
+            state.high.set(false);
+            clock.advance(MockDuration::from_millis(10));
+            assert!(detection.as_mut().poll(&mut cx).is_pending());
+            state.high.set(true);
+            clock.advance(MockDuration::from_millis(10));
+            assert_eq!(
+                detection.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(VibrationEvent {
+                    count: 1,
+                    active: true
+                }))
+            );
+        }
+        assert_eq!(piezo.count(), 1);
+        state.fail_wait.set(true);
+        assert_eq!(
+            pin!(piezo.wait_for_vibration_timeout(Duration::from_secs(1)))
+                .as_mut()
+                .poll(&mut cx),
+            Poll::Ready(Err(PiezoError::PinUnavailable))
+        );
+        assert_eq!(
+            pin!(piezo.wait_for_silence_timeout(Duration::from_secs(1)))
+                .as_mut()
+                .poll(&mut cx),
+            Poll::Ready(Err(PiezoError::PinUnavailable))
+        );
+    }
+
+    #[test]
+    fn gpio_errors_are_reported() {
+        let state = Rc::new(PinState::default());
+        let mut piezo = PiezoVibration::new(MockPin(state.clone()));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        state.fail_read.set(true);
+        assert_eq!(piezo.is_vibrating(), Err(PiezoError::PinUnavailable));
+        assert_eq!(piezo.state(), Err(PiezoError::PinUnavailable));
+        assert_eq!(
+            pin!(piezo.wait_for_vibration()).as_mut().poll(&mut cx),
+            Poll::Ready(Err(PiezoError::PinUnavailable))
+        );
+        assert_eq!(piezo.count(), 0);
+        state.fail_read.set(false);
+        state.fail_wait.set(true);
+        assert_eq!(
+            pin!(piezo.wait_for_vibration()).as_mut().poll(&mut cx),
+            Poll::Ready(Err(PiezoError::PinUnavailable))
+        );
+        assert_eq!(
+            pin!(piezo.wait_for_silence()).as_mut().poll(&mut cx),
+            Poll::Ready(Err(PiezoError::PinUnavailable))
+        );
+        assert_eq!(piezo.count(), 0);
     }
 }

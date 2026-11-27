@@ -1,13 +1,12 @@
 // Copyright (C) 2026 Jorge Andre Castro
-// GPL-2.0-or-later
 
-//! Types d'erreur du driver Piezo.
+//! Error types for the piezo driver.
 
-/// Erreurs possibles du driver piézoélectrique.
+/// Possible piezo driver errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PiezoError {
-    /// Timeout atteint avant détection d'une vibration.
+    /// The timeout expired before a vibration was detected.
     Timeout,
-    /// Pin non disponible ou mal configuré.
+    /// Reading or waiting on the GPIO pin failed.
     PinUnavailable,
 }
